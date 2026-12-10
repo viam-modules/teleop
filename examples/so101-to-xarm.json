@@ -8,12 +8,6 @@
   "leader_gripper_commands": {
     "on_start": [ { "command": "set_torque", "enable": false } ]
   },
-  "leader_gripper_read_command": { "command": "get_position" },
-  "leader_gripper_read_key": "position_percentage",
-  "follower_gripper_mode": "command",
-  "follower_gripper_command": { "set": "$steps" },
-  "gripper_range": 850,
-  "gripper_invert": false,
   "rate_hz": 60,
   "smooth_tau_ms": 100,
   "pos_deadzone_mm": 1,

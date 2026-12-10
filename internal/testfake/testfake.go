@@ -1,6 +1,6 @@
 // Package testfake holds the fakes the module's tests drive engines with: a leader arm with
 // real forward kinematics on a stock rdk model, a motion service that records the teleop
-// DoCommands, and a gripper that answers a configurable read and records writes. They stand
+// DoCommands, and a gripper that reports a configurable opening and records writes. They stand
 // in for rdk's testutils/inject, which pulls a cgo-tagged motion fake and a media stack this
 // module has no use for.
 package testfake
@@ -360,80 +360,155 @@ func (m *Motion) StopCount() int {
 	return m.Stops
 }
 
-// Gripper answers one configured read command and records everything else as a write. It
-// satisfies gripper.Gripper for a resource.Dependencies map; only the methods below are real.
+// Gripper reports a configurable opening from PercentOpen, records every SetPercentOpen and
+// every DoCommand, and can be made unsupported, unreadable, slow or failing. It satisfies
+// gripper.Gripper for a resource.Dependencies map; only the methods below are real.
 type Gripper struct {
 	gripper.Gripper
 
 	mu sync.Mutex
-	// ReadName is the "command" value that is the read; Pct is what it reports under ReadKey.
-	ReadName string
-	ReadKey  string
-	Pct      float64
-	// Writes records every other DoCommand; Opens records Open (true) and Grab (false).
+	// Opening is what PercentOpen reports, 0 (closed) to 1 (open).
+	Opening float64
+	// ReadErr, if set, fails PercentOpen (grpc.UnimplementedError for a gripper without it).
+	ReadErr error
+	// Unsupported makes Properties report PercentOpenSupported false; PropsErr fails it.
+	Unsupported bool
+	PropsErr    error
+	// Sets records every SetPercentOpen; Writes records every DoCommand.
+	Sets   []float64
 	Writes []map[string]interface{}
-	Opens  []bool
-	// Block, if set, blocks every write until closed (an xArm jaw in motion).
+	// Block, if set, blocks every SetPercentOpen until it is closed or the call's context
+	// ends (a jaw in motion).
 	Block chan struct{}
-	// FailWrite fails every write.
-	FailWrite error
+	// LatestWins makes a blocked SetPercentOpen return a cancellation as soon as a newer one
+	// arrives, as a gripper module that retargets mid-move does. Without it calls run one at a
+	// time in arrival order, as a naive module's do.
+	LatestWins bool
+	// FailSet fails every SetPercentOpen that is not superseded.
+	FailSet error
+
+	serial    sync.Mutex
+	supersede chan struct{}
+	active    int
+	maxActive int
 }
 
-// NewGripper returns a Gripper answering read command name with pct under key.
-func NewGripper(readName, readKey string, pct float64) *Gripper {
-	return &Gripper{ReadName: readName, ReadKey: readKey, Pct: pct}
+// NewGripper returns a Gripper reporting opening.
+func NewGripper(opening float64) *Gripper {
+	return &Gripper{Opening: opening}
 }
 
 func (g *Gripper) Name() resource.Name { return gripper.Named("gripper") }
 
-// SetPct changes what the read reports.
-func (g *Gripper) SetPct(p float64) {
+// SetOpening changes what PercentOpen reports.
+func (g *Gripper) SetOpening(v float64) {
 	g.mu.Lock()
-	g.Pct = p
+	g.Opening = v
 	g.mu.Unlock()
 }
 
-func (g *Gripper) Open(context.Context, map[string]interface{}) error {
+func (g *Gripper) PercentOpen(context.Context, map[string]interface{}) (float64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.Opens = append(g.Opens, true)
-	return nil
+	if g.ReadErr != nil {
+		return 0, g.ReadErr
+	}
+	return g.Opening, nil
 }
 
-func (g *Gripper) Grab(context.Context, map[string]interface{}) (bool, error) {
+func (g *Gripper) Properties(context.Context, map[string]interface{}) (gripper.Properties, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.Opens = append(g.Opens, false)
-	return true, nil
+	if g.PropsErr != nil {
+		return gripper.Properties{}, g.PropsErr
+	}
+	return gripper.Properties{PercentOpenSupported: !g.Unsupported}, nil
+}
+
+func (g *Gripper) SetPercentOpen(ctx context.Context, v float64, _ map[string]interface{}) error {
+	g.mu.Lock()
+	g.Sets = append(g.Sets, v)
+	block, fail, latest := g.Block, g.FailSet, g.LatestWins
+	var superseded chan struct{}
+	if latest {
+		if g.supersede != nil {
+			close(g.supersede)
+		}
+		superseded = make(chan struct{})
+		g.supersede = superseded
+	}
+	g.active++
+	if g.active > g.maxActive {
+		g.maxActive = g.active
+	}
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.active--
+		g.mu.Unlock()
+	}()
+	if !latest {
+		g.serial.Lock()
+		defer g.serial.Unlock()
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-superseded:
+			return fmt.Errorf("superseded by a newer SetPercentOpen: %w", context.Canceled)
+		}
+	}
+	return fail
 }
 
 func (g *Gripper) DoCommand(_ context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
 	g.mu.Lock()
-	if g.ReadName != "" && cmd["command"] == g.ReadName {
-		resp := map[string]interface{}{g.ReadKey: g.Pct}
-		g.mu.Unlock()
-		return resp, nil
-	}
+	defer g.mu.Unlock()
 	g.Writes = append(g.Writes, cmd)
-	block, failWrite := g.Block, g.FailWrite
-	g.mu.Unlock()
-	if block != nil {
-		<-block
-	}
-	if failWrite != nil {
-		return nil, failWrite
-	}
 	return map[string]interface{}{}, nil
 }
 
-// WriteCount is how many writes were received.
+// SetCalls returns a copy of every SetPercentOpen received.
+func (g *Gripper) SetCalls() []float64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]float64(nil), g.Sets...)
+}
+
+// SetCount is how many SetPercentOpen calls were received.
+func (g *Gripper) SetCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.Sets)
+}
+
+// LastSet is the latest SetPercentOpen value, or -1 if none.
+func (g *Gripper) LastSet() float64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.Sets) == 0 {
+		return -1
+	}
+	return g.Sets[len(g.Sets)-1]
+}
+
+// MaxActive is the most SetPercentOpen calls that were in progress at once.
+func (g *Gripper) MaxActive() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.maxActive
+}
+
+// WriteCount is how many DoCommands were received.
 func (g *Gripper) WriteCount() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return len(g.Writes)
 }
 
-// LastWrite is the latest write, or nil.
+// LastWrite is the latest DoCommand, or nil.
 func (g *Gripper) LastWrite() map[string]interface{} {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -441,13 +516,6 @@ func (g *Gripper) LastWrite() map[string]interface{} {
 		return nil
 	}
 	return g.Writes[len(g.Writes)-1]
-}
-
-// OpenCount is how many Open/Grab calls were received.
-func (g *Gripper) OpenCount() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return len(g.Opens)
 }
 
 // PoseTracker reports configured bodies; a body not set is "not tracked".

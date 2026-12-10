@@ -11,6 +11,7 @@ Both models:
 - Cap how fast the follower's commanded pose may move (`max_speed_mm_per_s`, `max_rotation_deg_per_s`), whatever the hand does and whatever `scale` is. The caps cannot be turned off.
 - End the session when the teleop pipeline reports **any** error (an arm fault, an emergency stop, a planner failure) and refuse `start` while it does. A failing pipeline never fails the sends, because `teleop_move` only stores a pose, so the 200 ms status poll is the only place it shows.
 - Need the follower, its gripper and the motion service in one frame system, with a `frame` block on the follower so `follower_component` has a pose in `world`.
+- Mirror a leader gripper onto a follower gripper when both `leader_gripper` and `follower_gripper` are set: the leader's `GetPercentOpen` is sent to the follower's `SetPercentOpen` unchanged, since both use the same scale (0 = closed, 1 = open). Both grippers' modules must implement these; a leader without `GetPercentOpen` fails `start` by name, and a follower without `SetPercentOpen` is driven open (≥ 0.5) or closed (< 0.5) by viam-server instead. See [Removed attributes](#removed-attributes) for the DoCommand attributes this replaced.
 
 ---
 
@@ -52,15 +53,11 @@ A session also ends on its own when the hand loses tracking, the pipeline report
   "leader_tool_offset_mm": { "x": 0, "y": 0, "z": 100 },
   "leader_hold": "manual",
   "leader_gripper_commands": { "on_start": [{ "command": "set_torque", "enable": false }] },
-  "leader_gripper_read_command": { "command": "get_position" },
-  "leader_gripper_read_key": "position_percentage",
-  "follower_gripper_mode": "command",
-  "follower_gripper_command": { "set": "$steps" },
   "pairs": [
     { "name": "right", "leader_arm": "right-leader-arm", "leader_gripper": "right-leader-gripper",
-      "follower_component": "right-gripper", "follower_gripper": "right-gripper", "gripper_range": 850 },
+      "follower_component": "right-gripper", "follower_gripper": "right-gripper" },
     { "name": "left", "leader_arm": "left-leader-arm", "leader_gripper": "left-leader-gripper",
-      "follower_component": "left-arm", "follower_gripper": "left-gripper", "gripper_range": 255, "gripper_invert": true }
+      "follower_component": "left-arm", "follower_gripper": "left-gripper" }
   ]
 }
 ```
@@ -102,14 +99,8 @@ More in [`examples/clutch-pedal-so101.json`](examples/clutch-pedal-so101.json) a
 | `manual_mode`                 | object      | No                | With `manual`: the `extra` map passed to `SetManualMode`.                                                                                         |
 | `leader_commands`             | object      | No                | With `custom`: `before_start`, `after_start`, `on_stop` lists of leader DoCommand payloads.                                                       |
 | `leader_gripper_commands`     | object      | No                | `on_start` and `on_stop` lists of leader gripper DoCommand payloads, sent with the hold.                                                           |
-| `leader_gripper`              | string      | No                | Arm source: leader gripper to mirror. Needs `follower_gripper`, `leader_gripper_read_command` and `leader_gripper_read_key`.                       |
-| `follower_gripper`            | string      | No                | Follower gripper. Needs `leader_gripper`.                                                                                                         |
-| `leader_gripper_read_command` | object      | With gripper      | DoCommand sent to the leader gripper every tick.                                                                                                  |
-| `leader_gripper_read_key`     | string      | With gripper      | Dotted path to the 0..100 opening in the response. Checked on `start`.                                                                            |
-| `follower_gripper_mode`       | string      | No                | `open_close` (`Open` above 60 %, `Grab` below 40 %), `command` (send `follower_gripper_command`) or `off`. Defaults to `open_close`.             |
-| `follower_gripper_command`    | object      | With `command`    | DoCommand template. `"$steps"` → `round(pct / 100 × gripper_range)`, `"$pct"` → the percentage.                                                  |
-| `gripper_range`               | float       | No                | Value of `$steps` at 100 %. Defaults to `850`.                                                                                                    |
-| `gripper_invert`              | bool        | No                | Flip the leader percentage. Defaults to `false`.                                                                                                  |
+| `leader_gripper`              | string      | No                | Arm source: leader gripper to mirror, read with `GetPercentOpen`. Needs `follower_gripper`.                                                       |
+| `follower_gripper`            | string      | No                | Follower gripper, driven with `SetPercentOpen`. Needs `leader_gripper`.                                                                           |
 | `capture_control_sensor`      | string      | No                | Sensor sent `{"start-capture": true}` on `start` and `{"stop-capture": true}` on `stop`.                                                          |
 | `pairs`                       | object[]    | No                | Pairs, each a `name` plus any keys above.                                                                                                         |
 
@@ -180,7 +171,7 @@ Returns:
 | `consecutive_errors` / `errors_total` / `last_error` / `last_error_at` | Cycle errors.                                                                             |
 | `last_rpc_ms` / `source_read_ms` / `gripper_read_ms`                   | The last `teleop_move`, hand read and gripper read durations.                             |
 | `rate_hz` / `rotation_mode`                                            | The configured rate and the current rotation mode.                                        |
-| `gripper_pct` / `gripper_writes`                                       | The last percentage accepted and how many follower writes were issued.                    |
+| `gripper_pct` / `gripper_writes`                                       | The last opening accepted, in percent, and how many `SetPercentOpen` calls were issued.   |
 | `pipeline_error` / `pipeline_plan_ms`                                  | Copied from the motion service's `teleop_status` every 200 ms.                            |
 
 ---
@@ -215,16 +206,12 @@ Arm methods used on the leader: `EndPosition` and `JointPositions` always; `Kine
   "align_on_start": false,
   "leader_hold": "manual",
   "leader_gripper_commands": { "on_start": [{ "command": "set_torque", "enable": false }] },
-  "leader_gripper_read_command": { "command": "get_position" },
-  "leader_gripper_read_key": "position_percentage",
-  "follower_gripper_mode": "command",
-  "follower_gripper_command": { "set": "$steps" },
   "pairs": [
     { "name": "right", "leader_arm": "right-leader-arm", "leader_gripper": "right-leader-gripper",
       "follower_component": "right-gripper", "follower_gripper": "right-gripper" },
     { "name": "left", "leader_arm": "left-leader-arm", "leader_gripper": "left-leader-gripper",
       "follower_component": "left-arm", "follower_gripper": "left-gripper",
-      "origin_translation_mm": { "x": 0, "y": 1000, "z": 105 }, "gripper_range": 255, "gripper_invert": true }
+      "origin_translation_mm": { "x": 0, "y": 1000, "z": 105 } }
   ]
 }
 ```
@@ -254,14 +241,8 @@ More in [`examples/so101-to-xarm.json`](examples/so101-to-xarm.json).
 | `manual_mode`                 | object      | No             | With `manual`: the `extra` map passed to `SetManualMode`.                                                                                |
 | `leader_commands`             | object      | No             | With `custom`: `before_start`, `after_start`, `on_stop` lists of leader DoCommand payloads.                                              |
 | `leader_gripper_commands`     | object      | No             | `on_start` and `on_stop` lists of leader gripper DoCommand payloads. An SO-101 needs `set_torque` off on start to free its trigger.      |
-| `leader_gripper`              | string      | No             | Leader gripper to mirror. Set with `follower_gripper`.                                                                                   |
-| `follower_gripper`            | string      | No             | Follower gripper. Set with `leader_gripper`.                                                                                             |
-| `leader_gripper_read_command` | object      | With gripper   | DoCommand sent to the leader gripper every tick.                                                                                         |
-| `leader_gripper_read_key`     | string      | With gripper   | Dotted path to the 0..100 opening in the response. Checked on `start`.                                                                   |
-| `follower_gripper_mode`       | string      | No             | `open_close`, `command` or `off`. `xarm` is accepted as an alias of `command`. Defaults to `open_close`.                                  |
-| `follower_gripper_command`    | object      | With `command` | DoCommand template with `"$steps"` and `"$pct"` tokens.                                                                                  |
-| `gripper_range`               | float       | No             | Value of `$steps` at 100 %. Defaults to `850`.                                                                                           |
-| `gripper_invert`              | bool        | No             | Flip the leader percentage. Defaults to `false`.                                                                                         |
+| `leader_gripper`              | string      | No             | Leader gripper to mirror, read with `GetPercentOpen`. Set with `follower_gripper`.                                                       |
+| `follower_gripper`            | string      | No             | Follower gripper, driven with `SetPercentOpen`. Set with `leader_gripper`.                                                               |
 | `auto_start`                  | bool        | No             | Start every pair on configure. A pair that fails fails the configure. Defaults to `false`.                                               |
 | `pairs`                       | object[]    | No             | Pairs, each a `name` plus any keys above.                                                                                                |
 
@@ -276,6 +257,17 @@ Shared by both models.
 | `none`   | Nothing.                                                                                                                                                           | A leader that is already compliant, or one you hold yourself.          |
 | `manual` | `SetManualMode(false)` first, `SetManualMode(true, manual_mode)` to hold, `SetManualMode(false)` to release. Refused if `Properties` lacks `SupportManualMode`.     | Any arm module with manual mode (SO-101 since v0.13).                  |
 | `custom` | `leader_commands` lists at the same points. `before_start` failures are ignored; an `after_start` failure aborts and sends `on_stop`; `on_stop` failures are warned. | A leader whose module has no manual-mode API.                          |
+
+### Removed attributes
+
+Shared by both models. These configured a DoCommand gripper adapter and are now rejected by name: the leader gripper is read with `GetPercentOpen` and the follower driven with `SetPercentOpen`, so their gripper modules must implement them.
+
+| Attribute                                                 | Replaced by                                                                                  |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `leader_gripper_read_command` / `leader_gripper_read_key` | The leader gripper's `GetPercentOpen`.                                                       |
+| `follower_gripper_mode` / `follower_gripper_command`      | The follower gripper's `SetPercentOpen`; viam-server opens or closes one that lacks it.      |
+| `gripper_range`                                           | Nothing: both grippers use 0 (closed) to 1 (open), and each module maps that onto its range. |
+| `gripper_invert`                                          | Nothing: the gripper module owns the direction.                                              |
 
 ### DoCommand
 
@@ -330,7 +322,7 @@ internal/leaderfollower/   leader-follower engine, absolute mapping, best-effort
 internal/hold/             leader hold (none / arm manual mode / custom DoCommands)
 internal/pipeline/         motion service teleop pipeline client + latest-wins sender
 internal/filter/           smoothing, outlier rejection, deadzone, speed caps
-internal/gripper/          follower gripper output (async, latest-wins) and leader gripper reader
+internal/percentopen/      follower gripper SetPercentOpen stream (latest-wins) and leader GetPercentOpen read
 internal/pairs/            "top-level defaults + pairs list" config resolution
 internal/posemath/         orientation error, pose maps
 internal/testfake/         test fakes: arm with real kinematics, motion service, gripper, pose tracker, frame system

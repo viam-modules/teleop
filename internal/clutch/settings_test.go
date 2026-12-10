@@ -1,12 +1,12 @@
 package clutch
 
 import (
+	"encoding/json"
 	"testing"
 
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/test"
 
-	"teleop/internal/gripper"
 	"teleop/internal/hold"
 )
 
@@ -29,7 +29,6 @@ func TestDefaultsDependOnTheSource(t *testing.T) {
 	test.That(t, cfg.MaxSpeedMMPerSec, test.ShouldEqual, 250)
 	test.That(t, cfg.MaxRotDegPerSec, test.ShouldEqual, 180)
 	test.That(t, cfg.Hold.Mode, test.ShouldEqual, hold.None)
-	test.That(t, cfg.Gripper.Mode, test.ShouldEqual, gripper.ModeOpenClose)
 
 	cfg, err = armSettings().Resolve()
 	test.That(t, err, test.ShouldBeNil)
@@ -89,14 +88,20 @@ func TestGripperMirroringIsArmOnly(t *testing.T) {
 	s = armSettings()
 	s.LeaderGripper = "lg"
 	s.FollowerGripper = "g"
-	bad(s, "leader_gripper_read_command is required")
-	s.LeaderGripperReadCommand = map[string]interface{}{"command": "get_position"}
-	s.LeaderGripperReadKey = "pct"
 	test.That(t, s.Validate(), test.ShouldBeNil)
-	s.FollowerGripperMode = "command"
-	bad(s, "follower_gripper_command")
-	s.FollowerGripperCommand = map[string]interface{}{"set": "$steps"}
-	test.That(t, s.Validate(), test.ShouldBeNil)
+}
+
+func TestTheGripperAdapterAttributesAreRejectedByName(t *testing.T) {
+	for _, key := range []string{"follower_gripper_mode", "follower_gripper_command", "gripper_range",
+		"gripper_invert", "leader_gripper_read_command", "leader_gripper_read_key"} {
+		var s Settings
+		raw := `{"leader_arm": "l", "follower_component": "f", "` + key + `": false}`
+		test.That(t, json.Unmarshal([]byte(raw), &s), test.ShouldBeNil)
+		err := s.Validate()
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldStartWith, key+" was removed from viam:teleop:clutch; "+
+			"the gripper API's SetPercentOpen (follower) and GetPercentOpen (leader) are used instead")
+	}
 }
 
 func TestHoldNeedsAnArmSource(t *testing.T) {

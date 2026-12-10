@@ -7,12 +7,12 @@ import (
 	"time"
 
 	"github.com/golang/geo/r3"
+	"go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/test"
 
-	"teleop/internal/gripper"
 	"teleop/internal/hold"
 	"teleop/internal/pipeline"
 	"teleop/internal/posemath"
@@ -60,17 +60,15 @@ func withCapture() rigOption {
 }
 func withHold(h hold.Config) rigOption { return func(c *Config, _ *rig, _ *Deps) { c.Hold = h } }
 
-// withLeaderGripper adds a leader gripper (arm rig) answering readName/readKey and a
-// follower gripper in command mode.
-func withLeaderGripper(readName, readKey string, pct float64) rigOption {
-	return func(c *Config, r *rig, d *Deps) {
-		r.leaderG = testfake.NewGripper(readName, readKey, pct)
-		r.followG = testfake.NewGripper("", "", 0)
+// withLeaderGripper adds a leader gripper (arm rig) reporting opening and a follower gripper.
+func withLeaderGripper(opening float64) rigOption {
+	return func(_ *Config, r *rig, d *Deps) {
+		r.leaderG = testfake.NewGripper(opening)
+		r.followG = testfake.NewGripper(0)
 		d.LeaderGripper, d.FollowerGripper = r.leaderG, r.followG
-		c.Gripper = gripper.OutputConfig{Mode: gripper.ModeCommand, Template: map[string]interface{}{"set": gripper.TokenSteps}, Range: 850, DeadbandPct: 3}
-		c.GripperRead = GripperReadConfig{Command: map[string]interface{}{"command": readName}, Key: readKey}
 	}
 }
+func withLogger(l logging.Logger) rigOption { return func(_ *Config, _ *rig, d *Deps) { d.Logger = l } }
 
 // baseConfig lifts the speed caps far out of the way, so the mapping tests see the mapping;
 // the caps have their own tests below.
@@ -386,12 +384,13 @@ func TestHoldLeaderRefusesAnArmWithoutManualMode(t *testing.T) {
 }
 
 func TestArmSourceMirrorsTheLeaderAndItsGripper(t *testing.T) {
-	r := newArmRig(t, withLeaderGripper("get_position", "pct", 40))
+	r := newArmRig(t, withLeaderGripper(0.4))
 	r.start(t)
 	r.waitForMoves(t, 1)
 	poseAlmostEqual(t, r.motion.LastMove(), followerStart, 1e-6, 1e-6)
-	waitFor(t, "a gripper write", func() bool { return r.followG.WriteCount() >= 1 })
-	test.That(t, r.followG.LastWrite()["set"], test.ShouldEqual, 340)
+	waitFor(t, "a gripper write", func() bool { return r.followG.SetCount() >= 1 })
+	test.That(t, r.followG.LastSet(), test.ShouldEqual, 0.4) // same scale, no inversion
+	test.That(t, r.engine.Status().GripperPct, test.ShouldEqual, 40)
 
 	before, _ := r.arm.Model().Transform(jHome)
 	after, _ := r.arm.Model().Transform(jA)
@@ -403,6 +402,34 @@ func TestArmSourceMirrorsTheLeaderAndItsGripper(t *testing.T) {
 	})
 
 	r.stop(t)
+}
+
+func TestALeaderGripperWithoutGetPercentOpenFailsStartByName(t *testing.T) {
+	r := newArmRig(t, withLeaderGripper(0.4))
+	r.leaderG.ReadErr = grpc.UnimplementedError
+	err := r.engine.Start(context.Background())
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, `leader gripper "gripper" does not implement GetPercentOpen`)
+	test.That(t, r.motion.StartCount(), test.ShouldEqual, 0)
+}
+
+func TestAFollowerGripperWithoutSetPercentOpenIsLoggedOnceAndStillDriven(t *testing.T) {
+	logger, logs := logging.NewObservedTestLogger(t)
+	r := newArmRig(t, withLeaderGripper(0.4), withLogger(logger))
+	r.followG.Unsupported = true
+	r.start(t)
+	waitFor(t, "a gripper write", func() bool { return r.followG.SetCount() >= 1 })
+	r.stop(t)
+	r.start(t) // every press of the clutch is a start: the check is not repeated
+	r.stop(t)
+	test.That(t, logs.FilterMessageSnippet("does not support SetPercentOpen").Len(), test.ShouldEqual, 1)
+
+	r2 := newArmRig(t, withLeaderGripper(0.4))
+	r2.followG.PropsErr = errors.New("connection refused")
+	err := r2.engine.Start(context.Background())
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "connection refused")
+	test.That(t, r2.motion.StartCount(), test.ShouldEqual, 0)
 }
 
 func TestArmSourceReadFailuresEndTheLoopAfterTheLimit(t *testing.T) {

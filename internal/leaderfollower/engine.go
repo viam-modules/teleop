@@ -14,8 +14,8 @@ import (
 	"go.viam.com/rdk/spatialmath"
 
 	"teleop/internal/filter"
-	"teleop/internal/gripper"
 	"teleop/internal/hold"
+	"teleop/internal/percentopen"
 	"teleop/internal/pipeline"
 	"teleop/internal/posemath"
 )
@@ -65,9 +65,9 @@ func maxJointGapDeg(a, b []referenceframe.Input) (float64, int) {
 // nil; Now may be nil for the wall clock.
 type Deps struct {
 	Leader          Leader
-	LeaderGripper   gripper.Gripper
+	LeaderGripper   percentopen.Gripper
 	Pipeline        *pipeline.Pipeline
-	FollowerGripper gripper.Gripper
+	FollowerGripper percentopen.Gripper
 	Logger          logging.Logger
 	Now             func() time.Time
 }
@@ -145,8 +145,8 @@ type Engine struct {
 
 	sender  *pipeline.Sender
 	limiter *filter.Limiter
-	out     *gripper.Output
-	reader  *gripper.Reader // nil without a leader gripper
+	out     *percentopen.Output
+	reader  percentopen.Gripper // the leader gripper; nil without one
 	holder  *hold.Holder
 
 	// goal is the latest filtered target; the limiter walks toward it every tick. Touched only
@@ -204,9 +204,6 @@ func New(deps Deps, cfg Config) (*Engine, error) {
 	if cfg.Hold.Mode == "" {
 		cfg.Hold.Mode = HoldNone
 	}
-	if cfg.Gripper.Mode == "" {
-		cfg.Gripper.Mode = gripper.ModeOpenClose
-	}
 	e := &Engine{deps: deps, cfg: cfg}
 	e.sender = pipeline.NewSender(deps.Pipeline, cfg.MoveTimeout)
 	if cfg.MaxSpeedMMPerSec <= 0 {
@@ -222,13 +219,9 @@ func New(deps Deps, cfg Config) (*Engine, error) {
 		leaderGripper = deps.LeaderGripper
 	}
 	e.holder = hold.New(deps.Leader, leaderGripper, cfg.Hold, deps.Logger)
-	e.out = gripper.NewOutput(deps.FollowerGripper, cfg.Gripper)
+	e.out = percentopen.NewOutput(deps.FollowerGripper)
 	if deps.LeaderGripper != nil && e.out.Enabled() {
-		r, err := gripper.NewReader(deps.LeaderGripper, cfg.GripperRead.Command, cfg.GripperRead.Key)
-		if err != nil {
-			return nil, err
-		}
-		e.reader = r
+		e.reader = deps.LeaderGripper
 	}
 	return e, nil
 }
@@ -261,9 +254,13 @@ func (e *Engine) Start(ctx context.Context) error {
 		return err
 	}
 	if e.reader != nil {
-		// One read now, so a wrong command or key fails Start with a message that names it,
-		// instead of failing every tick until the loop gives up.
-		if _, err := e.reader.Read(ctx); err != nil {
+		// One read now, so a leader gripper without GetPercentOpen fails Start with a message
+		// that names it, instead of failing every tick until the loop gives up.
+		if _, err := percentopen.Read(ctx, e.reader); err != nil {
+			e.releaseLeader(ctx)
+			return err
+		}
+		if err := e.out.Check(ctx, e.deps.Logger); err != nil {
 			e.releaseLeader(ctx)
 			return err
 		}
@@ -518,7 +515,7 @@ func (e *Engine) Status() Status {
 		LeaderReadMs:      float64(e.leaderReadNanos.Load()) / 1e6,
 		GripperReadMs:     float64(e.gripperReadNanos.Load()) / 1e6,
 		RateHz:            e.cfg.RateHz,
-		GripperPct:        e.out.Pct(),
+		GripperPct:        e.out.Target() * 100,
 		GripperWrites:     e.out.Writes(),
 		PipelineError:     e.pipelineError,
 		PipelinePlanMs:    e.pipelinePlanMs,
@@ -705,18 +702,18 @@ func (e *Engine) MapTarget(leader spatialmath.Pose) spatialmath.Pose {
 	return target
 }
 
-// mirrorGripper reads the leader gripper and offers the percentage to the follower output,
+// mirrorGripper reads the leader gripper's opening and offers it to the follower output,
 // which writes on change, asynchronously. The read is synchronous (one bus transaction).
 func (e *Engine) mirrorGripper(ctx context.Context) error {
 	if e.reader == nil {
 		return nil
 	}
 	start := time.Now()
-	pct, err := e.reader.Read(ctx)
+	v, err := percentopen.Read(ctx, e.reader)
 	e.gripperReadNanos.Store(time.Since(start).Nanoseconds())
 	if err != nil {
 		return err
 	}
-	e.out.Set(pct)
+	e.out.Set(v)
 	return nil
 }

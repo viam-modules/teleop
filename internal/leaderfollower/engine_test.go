@@ -7,13 +7,13 @@ import (
 	"time"
 
 	"github.com/golang/geo/r3"
+	"go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/test"
 
 	"teleop/internal/filter"
-	"teleop/internal/gripper"
 	"teleop/internal/pipeline"
 	"teleop/internal/posemath"
 	"teleop/internal/testfake"
@@ -33,6 +33,7 @@ type rig struct {
 	motion   *testfake.Motion
 	leaderG  *testfake.Gripper
 	followG  *testfake.Gripper
+	logCount func(snippet string) int // log lines containing snippet
 	engine   *Engine
 	mapping  Mapping
 	follower spatialmath.Pose
@@ -49,14 +50,11 @@ func withAlignLimit(mm float64) rigOption {
 	return func(c *Config, _ *rig) { c.AlignMaxPositionErrorMM = mm }
 }
 
-// withGrippers adds a leader gripper answering readName/readKey and a follower in command
-// mode with a {"set": $steps} template.
-func withGrippers(readName, readKey string, pct float64) rigOption {
-	return func(c *Config, r *rig) {
-		r.leaderG = testfake.NewGripper(readName, readKey, pct)
-		r.followG = testfake.NewGripper("", "", 0)
-		c.Gripper = gripper.OutputConfig{Mode: gripper.ModeCommand, Template: map[string]interface{}{"set": gripper.TokenSteps}, Range: 850, DeadbandPct: 3}
-		c.GripperRead = GripperReadConfig{Command: map[string]interface{}{"command": readName}, Key: readKey}
+// withGrippers adds a leader gripper reporting opening and a follower gripper.
+func withGrippers(opening float64) rigOption {
+	return func(_ *Config, r *rig) {
+		r.leaderG = testfake.NewGripper(opening)
+		r.followG = testfake.NewGripper(0)
 	}
 }
 
@@ -86,10 +84,12 @@ func newRig(t *testing.T, followerJoints []referenceframe.Input, opts ...rigOpti
 	for _, o := range opts {
 		o(&cfg, r)
 	}
+	logger, logs := logging.NewObservedTestLogger(t)
+	r.logCount = func(snippet string) int { return logs.FilterMessageSnippet(snippet).Len() }
 	deps := Deps{
 		Leader:   r.leader,
 		Pipeline: pipeline.New(r.motion, "builtin", "follower-gripper"),
-		Logger:   logging.NewTestLogger(t),
+		Logger:   logger,
 	}
 	if r.leaderG != nil {
 		deps.LeaderGripper = r.leaderG
@@ -279,7 +279,7 @@ func TestHoldCustomSendsTheConfiguredListsInOrderAndAbortsOnAnAfterStartFailure(
 		OnStart: []map[string]interface{}{{"command": "free_trigger"}},
 		OnStop:  []map[string]interface{}{{"command": "lock_trigger"}},
 	}}
-	r := newRig(t, jA, withHold(hold), withGrippers("get_position", "pct", 50))
+	r := newRig(t, jA, withHold(hold), withGrippers(0.5))
 	ctx := context.Background()
 	test.That(t, r.engine.Start(ctx), test.ShouldBeNil)
 	test.That(t, r.leader.CommandNames(), test.ShouldResemble, []string{"exit_hold", "enter_hold", "second"})
@@ -292,7 +292,7 @@ func TestHoldCustomSendsTheConfiguredListsInOrderAndAbortsOnAnAfterStartFailure(
 	test.That(t, r.leaderG.LastWrite()["command"], test.ShouldEqual, "lock_trigger")
 
 	// A failing after_start aborts Start, sends on_stop, and registers nothing.
-	r2 := newRig(t, jA, withHold(hold), withGrippers("get_position", "pct", 50))
+	r2 := newRig(t, jA, withHold(hold), withGrippers(0.5))
 	r2.leader.FailCommand, r2.leader.FailCommandErr = "second", errors.New("overload")
 	err := r2.engine.Start(ctx)
 	test.That(t, err, test.ShouldNotBeNil)
@@ -376,61 +376,85 @@ func TestRotationDisabledHoldsTheFollowersStartOrientation(t *testing.T) {
 	})
 }
 
-func TestGripperMirrorsOnChangeOnlyThroughTheConfiguredCommands(t *testing.T) {
-	r := newRig(t, jA, withGrippers("get_position", "position_percentage", 50))
+func TestGripperMirrorsTheLeadersOpeningStraightThroughOnChange(t *testing.T) {
+	r := newRig(t, jA, withGrippers(0.25))
 	test.That(t, r.engine.Start(context.Background()), test.ShouldBeNil)
-	waitFor(t, "first gripper write", func() bool { return r.followG.WriteCount() >= 1 })
-	test.That(t, r.followG.LastWrite(), test.ShouldResemble, map[string]interface{}{"set": 425.0})
-	time.Sleep(30 * time.Millisecond) // many ticks at the same percentage
-	test.That(t, r.followG.WriteCount(), test.ShouldEqual, 1)
-	r.leaderG.SetPct(51) // inside the deadband
-	time.Sleep(30 * time.Millisecond)
-	test.That(t, r.followG.WriteCount(), test.ShouldEqual, 1)
-	r.leaderG.SetPct(60)
-	waitFor(t, "second gripper write", func() bool { return r.followG.WriteCount() >= 2 })
-	test.That(t, r.followG.LastWrite()["set"], test.ShouldEqual, 510.0)
+	waitFor(t, "first gripper write", func() bool { return r.followG.SetCount() >= 1 })
+	test.That(t, r.followG.LastSet(), test.ShouldEqual, 0.25) // same scale, no inversion
+	time.Sleep(30 * time.Millisecond)                         // many ticks at the same opening
+	test.That(t, r.followG.SetCount(), test.ShouldEqual, 1)
+	r.leaderG.SetOpening(0.26) // inside the deadband
+	time.Sleep(80 * time.Millisecond)
+	test.That(t, r.followG.SetCount(), test.ShouldEqual, 1)
+	r.leaderG.SetOpening(0.6)
+	waitFor(t, "second gripper write", func() bool { return r.followG.SetCount() >= 2 })
+	test.That(t, r.followG.LastSet(), test.ShouldEqual, 0.6)
 	st := r.engine.Status()
 	test.That(t, st.GripperPct, test.ShouldEqual, 60)
 	test.That(t, st.GripperWrites, test.ShouldEqual, 2)
 	test.That(t, st.GripperReadMs, test.ShouldBeGreaterThanOrEqualTo, 0)
+	test.That(t, r.followG.WriteCount(), test.ShouldEqual, 0) // no DoCommand
 }
 
 func TestABlockingFollowerGripperDoesNotStallTheMirrorLoop(t *testing.T) {
-	r := newRig(t, jA, withGrippers("get_position", "pct", 50))
+	r := newRig(t, jA, withGrippers(0.5))
 	r.followG.Block = make(chan struct{})
 	test.That(t, r.engine.Start(context.Background()), test.ShouldBeNil)
-	waitFor(t, "gripper write", func() bool { return r.followG.WriteCount() >= 1 })
+	waitFor(t, "gripper write", func() bool { return r.followG.SetCount() >= 1 })
 	c0 := r.engine.Status().Cycles
-	waitFor(t, "cycles while the jaw is stuck", func() bool { return r.engine.Status().Cycles > c0+20 })
-	r.leaderG.SetPct(70)
-	r.leaderG.SetPct(90)
-	time.Sleep(20 * time.Millisecond)
-	test.That(t, r.followG.WriteCount(), test.ShouldEqual, 1)
+	waitFor(t, "cycles while the jaw is moving", func() bool { return r.engine.Status().Cycles > c0+20 })
+	r.leaderG.SetOpening(0.7)
+	waitFor(t, "a second write while the first is outstanding", func() bool { return r.followG.SetCount() >= 2 })
+	r.leaderG.SetOpening(0.8)
+	r.leaderG.SetOpening(0.9)
+	time.Sleep(80 * time.Millisecond)
+	test.That(t, r.followG.SetCount(), test.ShouldEqual, 2) // two outstanding: the rest is held
 	close(r.followG.Block)
-	waitFor(t, "pending write", func() bool { return r.followG.WriteCount() >= 2 })
-	time.Sleep(20 * time.Millisecond)
-	test.That(t, r.followG.LastWrite()["set"], test.ShouldEqual, 765.0) // the latest, not every step
+	waitFor(t, "held write", func() bool { return r.followG.SetCount() >= 3 })
+	time.Sleep(80 * time.Millisecond)
+	test.That(t, r.followG.SetCalls(), test.ShouldResemble, []float64{0.5, 0.7, 0.9}) // the latest, not every step
 }
 
-func TestAWrongGripperReadKeyFailsStartByName(t *testing.T) {
-	r := newRig(t, jA, withGrippers("get_position", "position_percentage", 50))
-	r.leaderG.ReadKey = "opening"
+func TestALeaderGripperWithoutGetPercentOpenFailsStartByName(t *testing.T) {
+	r := newRig(t, jA, withGrippers(0.5))
+	r.leaderG.ReadErr = grpc.UnimplementedError
 	err := r.engine.Start(context.Background())
 	test.That(t, err, test.ShouldNotBeNil)
-	test.That(t, err.Error(), test.ShouldContainSubstring, `leader_gripper_read_key "position_percentage" not in response (keys: opening)`)
+	test.That(t, err.Error(), test.ShouldContainSubstring, `leader gripper "gripper" does not implement GetPercentOpen`)
 	test.That(t, r.motion.StartCount(), test.ShouldEqual, 0)
 	test.That(t, r.leader.InManualMode(), test.ShouldBeFalse) // released
 }
 
+func TestAFollowerWithoutSetPercentOpenIsLoggedAndStillDriven(t *testing.T) {
+	r := newRig(t, jA, withGrippers(0.5))
+	r.followG.Unsupported = true
+	ctx := context.Background()
+	test.That(t, r.engine.Start(ctx), test.ShouldBeNil)
+	waitFor(t, "gripper write", func() bool { return r.followG.SetCount() >= 1 })
+	test.That(t, r.engine.Stop(ctx), test.ShouldBeNil)
+	test.That(t, r.engine.Start(ctx), test.ShouldBeNil)
+	test.That(t, r.logCount("does not support SetPercentOpen"), test.ShouldEqual, 1)
+
+	// Any other Properties failure fails Start and releases the leader.
+	r2 := newRig(t, jA, withGrippers(0.5))
+	r2.followG.PropsErr = errors.New("connection refused")
+	err := r2.engine.Start(ctx)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "connection refused")
+	test.That(t, r2.motion.StartCount(), test.ShouldEqual, 0)
+	test.That(t, r2.leader.InManualMode(), test.ShouldBeFalse)
+}
+
 func TestAFailingFollowerGripperWriteDoesNotStopTheLoop(t *testing.T) {
-	r := newRig(t, jA, withGrippers("get_position", "pct", 50))
-	r.followG.FailWrite = errors.New("jaw stuck")
+	r := newRig(t, jA, withGrippers(0.5))
+	r.followG.FailSet = errors.New("jaw stuck")
 	test.That(t, r.engine.Start(context.Background()), test.ShouldBeNil)
-	waitFor(t, "gripper write", func() bool { return r.followG.WriteCount() >= 1 })
+	waitFor(t, "gripper write", func() bool { return r.followG.SetCount() >= 1 })
 	c0 := r.engine.Status().Cycles
 	waitFor(t, "cycles", func() bool { return r.engine.Status().Cycles > c0+20 })
 	test.That(t, r.engine.Status().Running, test.ShouldBeTrue)
 	test.That(t, r.engine.Status().ConsecutiveErrors, test.ShouldEqual, 0)
+	test.That(t, r.logCount("set follower gripper to 0.50 open: jaw stuck"), test.ShouldBeGreaterThanOrEqualTo, 1)
 }
 
 // TestAPipelineErrorStopsTheLoopAndUnregistersTheFollower: the sends keep succeeding when
