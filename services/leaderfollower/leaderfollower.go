@@ -270,6 +270,8 @@ func (s *service) statusMap(pair string) (map[string]interface{}, error) {
 			"gripper_writes":              st.GripperWrites,
 			"pipeline_error":              st.PipelineError,
 			"pipeline_plan_ms":            st.PipelinePlanMs,
+			"restarts":                    st.Restarts,
+			"restart_pending":             st.RestartPending,
 		}
 		if al := ne.engine.Align(); al != nil {
 			ps["align_poses"] = al.PosesMap()

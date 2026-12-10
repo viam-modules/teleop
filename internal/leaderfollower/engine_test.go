@@ -50,6 +50,11 @@ func withAlignLimit(mm float64) rigOption {
 	return func(c *Config, _ *rig) { c.AlignMaxPositionErrorMM = mm }
 }
 
+// withRestarts turns on restarting after a pipeline error (the rig leaves it off).
+func withRestarts(n int) rigOption {
+	return func(c *Config, _ *rig) { c.PipelineErrorRestarts = n }
+}
+
 // withGrippers adds a leader gripper reporting opening and a follower gripper.
 func withGrippers(opening float64) rigOption {
 	return func(_ *Config, r *rig) {
@@ -462,7 +467,7 @@ func TestAFailingFollowerGripperWriteDoesNotStopTheLoop(t *testing.T) {
 // and the follower must leave the pipeline at once so an arm whose driver clears its own
 // faults cannot resume toward the last target.
 func TestAPipelineErrorStopsTheLoopAndUnregistersTheFollower(t *testing.T) {
-	r := newRig(t, jA)
+	r := newRig(t, jA, withRestarts(0)) // restarting disabled: stop and stay stopped
 	ctx := context.Background()
 	test.That(t, r.engine.Start(ctx), test.ShouldBeNil)
 	r.motion.SetStatusError("xArm: Emergency Stop Button Pushed In")
@@ -482,10 +487,89 @@ func TestAPipelineErrorStopsTheLoopAndUnregistersTheFollower(t *testing.T) {
 	test.That(t, r.motion.StartCount(), test.ShouldEqual, 1)
 	test.That(t, r.leader.InManualMode(), test.ShouldBeFalse)
 
+	test.That(t, r.engine.Status().Restarts, test.ShouldEqual, 0)
+	test.That(t, r.engine.Status().RestartPending, test.ShouldBeFalse)
+
 	r.motion.SetStatusError("")
 	test.That(t, r.engine.Start(ctx), test.ShouldBeNil)
 	time.Sleep(50 * time.Millisecond)
 	test.That(t, r.engine.Status().Running, test.ShouldBeTrue)
+}
+
+// TestAPipelineErrorRestartsTheSessionFromTheFollowersCurrentPose: once the pipeline clears
+// its error, the engine runs Start again: the follower is re-registered where it is now and
+// the leader re-aligned to it, so nothing jumps to the pre-fault target.
+func TestAPipelineErrorRestartsTheSessionFromTheFollowersCurrentPose(t *testing.T) {
+	r := newRig(t, jA, withRestarts(3))
+	r.engine.restartDelay = 100 * time.Millisecond
+	test.That(t, r.engine.Start(context.Background()), test.ShouldBeNil)
+	r.motion.SetStatusError("teleop arm stream is closed")
+	waitFor(t, "loop stop", func() bool { return r.motion.StopCount() == 1 })
+	st := r.engine.Status()
+	test.That(t, st.StoppedReason, test.ShouldEqual, StopReasonPipelineError)
+	test.That(t, st.RestartPending, test.ShouldBeTrue)
+
+	// The arm is healthy and moved a little; the pipeline drops its error.
+	moved := spatialmath.Compose(spatialmath.NewPoseFromPoint(r3.Vector{X: 20}), r.follower)
+	r.motion.SetPose(moved)
+	r.motion.SetStatusError("")
+	waitFor(t, "restart", func() bool { return r.engine.Status().Restarts == 1 })
+	st = r.engine.Status()
+	test.That(t, st.Running, test.ShouldBeTrue)
+	test.That(t, st.RestartPending, test.ShouldBeFalse)
+	test.That(t, st.StoppedReason, test.ShouldEqual, StopReasonNone)
+	test.That(t, r.motion.StartCount(), test.ShouldEqual, 2)
+	regAt := referenceframe.ProtobufToPoseInFrame(r.motion.Starts[1].Destination).Pose()
+	poseAlmostEqual(t, regAt, moved, 1e-6, 1e-6)
+	test.That(t, r.leader.Moves, test.ShouldHaveLength, 2) // re-aligned to the moved follower
+	poseAlmostEqual(t, r.engine.Align().FollowerPose, moved, 1e-6, 1e-6)
+	test.That(t, st.LeaderHeld, test.ShouldBeTrue)
+	n := r.motion.MoveCount()
+	waitFor(t, "mirroring again", func() bool { return r.motion.MoveCount() > n })
+}
+
+func TestAPersistentPipelineErrorExhaustsTheRestartsAndStaysStopped(t *testing.T) {
+	r := newRig(t, jA, withRestarts(2))
+	r.engine.restartDelay = time.Millisecond
+	test.That(t, r.engine.Start(context.Background()), test.ShouldBeNil)
+	r.motion.SetStatusError("xArm: Emergency Stop Button Pushed In")
+	waitFor(t, "restarts to give up", func() bool {
+		st := r.engine.Status()
+		return !st.Running && !st.RestartPending
+	})
+	st := r.engine.Status()
+	test.That(t, st.StoppedReason, test.ShouldEqual, StopReasonPipelineError)
+	test.That(t, st.Restarts, test.ShouldEqual, 0)
+	test.That(t, r.motion.StartCount(), test.ShouldEqual, 1)  // each attempt refused before registering
+	test.That(t, r.leader.InManualMode(), test.ShouldBeFalse) // the failed Start let the leader go
+	test.That(t, r.logCount("restart attempt 1/2 failed"), test.ShouldEqual, 1)
+	test.That(t, r.logCount("restart attempt 2/2 failed"), test.ShouldEqual, 1)
+	test.That(t, r.logCount("staying stopped"), test.ShouldEqual, 1)
+}
+
+func TestStopDuringTheRestartBackoffCancelsTheRestart(t *testing.T) {
+	r := newRig(t, jA, withRestarts(3))
+	r.engine.restartDelay = time.Hour
+	ctx := context.Background()
+	test.That(t, r.engine.Start(ctx), test.ShouldBeNil)
+	r.motion.SetStatusError("teleop arm stream is closed")
+	waitFor(t, "restart pending", func() bool { return r.engine.Status().RestartPending })
+	r.motion.SetStatusError("")
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.engine.Stop(ctx) }()
+	select {
+	case err := <-stopped:
+		test.That(t, err, test.ShouldBeNil)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not cancel the pending restart")
+	}
+	st := r.engine.Status()
+	test.That(t, st.RestartPending, test.ShouldBeFalse)
+	test.That(t, st.StoppedReason, test.ShouldEqual, StopReasonStopped)
+	test.That(t, st.LeaderHeld, test.ShouldBeFalse)
+	test.That(t, r.motion.StartCount(), test.ShouldEqual, 1)
+	test.That(t, r.logCount("restart attempt"), test.ShouldEqual, 0)
 }
 
 func TestAFastLeaderIsFollowedAtTheCappedSpeed(t *testing.T) {

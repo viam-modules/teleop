@@ -47,6 +47,10 @@ const alignMovedThresholdDeg = 2.0
 // statusPollInterval is how often the pipeline's own status is read while mirroring.
 const statusPollInterval = 200 * time.Millisecond
 
+// restartHealthyAfter is how long a restarted loop must run without a pipeline error before
+// the restart budget is refilled, so rare faults over a long session do not exhaust it.
+const restartHealthyAfter = 30 * time.Second
+
 // maxJointGapDeg returns the largest per-joint |a-b| in degrees and which joint it was.
 func maxJointGapDeg(a, b []referenceframe.Input) (float64, int) {
 	worst, idx := 0.0, 0
@@ -136,6 +140,10 @@ type Status struct {
 	// a goal the planner rejects shows up ONLY there, the sends keep succeeding.
 	PipelineError  string  `json:"pipeline_error"`
 	PipelinePlanMs float64 `json:"pipeline_plan_ms"`
+	// Restarts counts sessions restarted after a pipeline error since the last Start;
+	// RestartPending is true while a restart is waiting or being attempted.
+	Restarts       uint64 `json:"restarts"`
+	RestartPending bool   `json:"restart_pending"`
 }
 
 // Engine runs one leader→follower Cartesian mirror session.
@@ -154,6 +162,9 @@ type Engine struct {
 	goal          spatialmath.Pose
 	pipelineFault atomic.Pointer[string] // set by pollStatus, acted on by tick
 
+	// opMu serializes Start, Stop and restart attempts, so none of them interleaves with
+	// another inside closeSessionLocked's unlocked window. Taken before mu.
+	opMu    sync.Mutex
 	mu      sync.Mutex
 	running bool // the mirror loop is alive
 	// sessionOpen is true from a successful alignment until Stop: the leader is held and the
@@ -175,6 +186,16 @@ type Engine struct {
 	stoppedReason                     StopReason
 	pipelineError                     string
 	pipelinePlanMs                    float64
+
+	// Restart after a pipeline error (restart.go). restartAttempts is the budget used since
+	// the last Start or healthy stretch; restarts counts successful restarts since Start.
+	restartDelay    time.Duration // backoff before the first attempt, doubled per attempt
+	restartPending  bool
+	restartCancel   context.CancelFunc
+	restartDone     chan struct{} // closed when the pending restart's goroutine exits
+	restartAttempts int
+	restarts        uint64
+	restartedAt     time.Time
 
 	leaderReadNanos  atomic.Int64
 	gripperReadNanos atomic.Int64
@@ -204,7 +225,7 @@ func New(deps Deps, cfg Config) (*Engine, error) {
 	if cfg.Hold.Mode == "" {
 		cfg.Hold.Mode = HoldNone
 	}
-	e := &Engine{deps: deps, cfg: cfg}
+	e := &Engine{deps: deps, cfg: cfg, restartDelay: time.Second}
 	e.sender = pipeline.NewSender(deps.Pipeline, cfg.MoveTimeout)
 	if cfg.MaxSpeedMMPerSec <= 0 {
 		cfg.MaxSpeedMMPerSec = filter.DefaultMaxSpeedMMPerSec
@@ -231,10 +252,23 @@ func New(deps Deps, cfg Config) (*Engine, error) {
 // moves during Start; with AlignOnStart the leader does.
 func (e *Engine) Start(ctx context.Context) error {
 	e.mu.Lock()
+	e.cancelRestartLocked() // a pending restart gives way; it aborts once it sees the cancel
+	e.mu.Unlock()
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.running {
 		return nil
 	}
+	e.cancelRestartLocked() // one scheduled since the cancel above
+	e.restarts, e.restartAttempts = 0, 0
+	return e.startLocked(ctx)
+}
+
+// startLocked is Start's sequence, shared with the restart after a pipeline error. Caller
+// holds e.opMu and e.mu.
+func (e *Engine) startLocked(ctx context.Context) error {
 	if e.sessionOpen {
 		// The loop died on errors and nobody called Stop: clean up before re-aligning.
 		e.deps.Logger.Warn("Previous session ended on errors; releasing it before restarting")
@@ -457,15 +491,26 @@ func (e *Engine) alignLeader(ctx context.Context) (*Alignment, error) {
 
 // Stop ends the session: the loop stops, the follower is removed from the pipeline and holds
 // where it is, and the leader is released from its hold.
+// A pending restart is cancelled: none happens after Stop returns.
 func (e *Engine) Stop(ctx context.Context) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if !e.running && !e.sessionOpen {
-		return nil
+	e.cancelRestartLocked() // a restart in its backoff exits; one mid-attempt finishes first
+	e.mu.Unlock()
+	e.opMu.Lock()
+	e.mu.Lock()
+	var err error
+	if e.running || e.sessionOpen {
+		err = e.closeSessionLocked(ctx)
+		e.stoppedReason = StopReasonStopped
+		e.deps.Logger.Info("leader-follower stopped")
 	}
-	err := e.closeSessionLocked(ctx)
-	e.stoppedReason = StopReasonStopped
-	e.deps.Logger.Info("leader-follower stopped")
+	// The loop may have scheduled a restart after the cancel above and before it was stopped.
+	done := e.cancelRestartLocked()
+	e.mu.Unlock()
+	e.opMu.Unlock()
+	if done != nil {
+		<-done // waited outside opMu: the restart goroutine takes it to check for the cancel
+	}
 	return err
 }
 
@@ -519,6 +564,8 @@ func (e *Engine) Status() Status {
 		GripperWrites:     e.out.Writes(),
 		PipelineError:     e.pipelineError,
 		PipelinePlanMs:    e.pipelinePlanMs,
+		Restarts:          e.restarts,
+		RestartPending:    e.restartPending,
 	}
 	if !e.lastErrorAt.IsZero() {
 		st.LastErrorAt = e.lastErrorAt.Format(time.RFC3339)
@@ -617,6 +664,10 @@ func (e *Engine) tick(ctx context.Context) bool {
 		if perr := e.deps.Pipeline.Stop(stopCtx); perr != nil && !pipeline.IsSessionLost(perr) {
 			e.deps.Logger.Warnf("teleop_stop after pipeline error: %v", perr)
 		}
+		// A cancelled loop is being stopped by Stop or Start: no restart then.
+		if ctx.Err() == nil {
+			e.scheduleRestartLocked(*fault)
+		}
 		return true
 	}
 	var err error
@@ -656,6 +707,9 @@ func (e *Engine) tick(ctx context.Context) bool {
 	}
 	e.consecutiveErrors, e.lastError = 0, ""
 	e.cycles++
+	if e.restartAttempts > 0 && e.deps.Now().Sub(e.restartedAt) >= restartHealthyAfter {
+		e.restartAttempts = 0
+	}
 	return false
 }
 
