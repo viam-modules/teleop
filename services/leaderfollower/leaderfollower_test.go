@@ -45,11 +45,7 @@ func TestAttributesDecodeThroughRDK(t *testing.T) {
 		"leader_gripper_commands": map[string]interface{}{
 			"on_start": []interface{}{map[string]interface{}{"command": "set_torque", "enable": false}},
 		},
-		"follower_gripper_mode":       "command",
-		"follower_gripper_command":    map[string]interface{}{"set": "$steps"},
-		"leader_gripper_read_command": map[string]interface{}{"command": "get_position"},
-		"leader_gripper_read_key":     "position_percentage",
-		"auto_start":                  true,
+		"auto_start": true,
 		"pairs": []interface{}{
 			map[string]interface{}{"name": "left", "leader_arm": "left-leader-arm", "leader_gripper": "left-leader-gripper",
 				"follower_component": "left-gripper", "follower_gripper": "left-gripper"},
@@ -68,7 +64,6 @@ func TestAttributesDecodeThroughRDK(t *testing.T) {
 	test.That(t, cfg.LeaderCommands, test.ShouldNotBeNil)
 	test.That(t, cfg.LeaderCommands.AfterStart[0]["p_gain"], test.ShouldEqual, 4.0)
 	test.That(t, cfg.LeaderGripperCommands.OnStart[0]["enable"], test.ShouldEqual, false)
-	test.That(t, cfg.FollowerGripperCommand["set"], test.ShouldEqual, "$steps")
 	test.That(t, cfg.Pairs, test.ShouldHaveLength, 2)
 
 	deps, _, err := cfg.Validate("services.0")
@@ -96,13 +91,22 @@ func TestAStaleSo101ConfigIsRejectedWithTheReplacementNamed(t *testing.T) {
 	test.That(t, err, test.ShouldNotBeNil)
 	test.That(t, err.Error(), test.ShouldContainSubstring, "gripper_in_max_pct is no longer supported")
 	test.That(t, err.Error(), test.ShouldContainSubstring, "services.0")
+
+	// The DoCommand gripper adapter's attributes.
+	cfg, err = resource.TransformAttributeMap[*Config](utils.AttributeMap{
+		"leader_arm": "l", "follower_component": "f", "gripper_invert": true,
+	})
+	test.That(t, err, test.ShouldBeNil)
+	_, _, err = cfg.Validate("services.0")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "gripper_invert was removed from viam:teleop:leader-follower")
+	test.That(t, err.Error(), test.ShouldContainSubstring, "the gripper module owns the direction")
 }
 
 func TestValidateDeclaresEveryDependency(t *testing.T) {
 	cfg := &Config{Settings: engine.Settings{
 		LeaderArm: "leader-arm", FollowerComponent: "xarm-gripper",
 		LeaderGripper: "leader-gripper", FollowerGripper: "xarm-gripper",
-		LeaderGripperReadCommand: map[string]interface{}{"command": "get_position"}, LeaderGripperReadKey: "pct",
 	}}
 	deps, _, err := cfg.Validate("")
 	test.That(t, err, test.ShouldBeNil)
@@ -133,7 +137,7 @@ func twoPairRig(t *testing.T, logger logging.Logger, autoStart bool) (resource.R
 		arm.Named("right-leader"):     arms["right"],
 		motion.Named("left-motion"):   motions["left"],
 		motion.Named("right-motion"):  motions["right"],
-		gripper.Named("left-gripper"): testfake.NewGripper("", "", 0),
+		gripper.Named("left-gripper"): testfake.NewGripper(0),
 	}
 	conf := resource.Config{
 		Name: "teleop", API: generic.API, Model: Model,

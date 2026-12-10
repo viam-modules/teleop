@@ -8,8 +8,8 @@ import (
 	"go.viam.com/rdk/spatialmath"
 
 	"teleop/internal/filter"
-	"teleop/internal/gripper"
 	"teleop/internal/hold"
+	"teleop/internal/percentopen"
 )
 
 // RotationMode is how the hand's orientation reaches the follower.
@@ -70,13 +70,10 @@ type Settings struct {
 
 	// Gripper mirroring (arm source): the leader gripper drives the follower gripper while
 	// started, as in leader-follower.
-	FollowerGripperMode      gripper.Mode           `json:"follower_gripper_mode,omitempty"` // default "open_close"
-	FollowerGripperCommand   map[string]interface{} `json:"follower_gripper_command,omitempty"`
-	GripperRange             float64                `json:"gripper_range,omitempty"` // default 850
-	GripperInvert            bool                   `json:"gripper_invert,omitempty"`
-	LeaderGripper            string                 `json:"leader_gripper,omitempty"` // arm source
-	LeaderGripperReadCommand map[string]interface{} `json:"leader_gripper_read_command,omitempty"`
-	LeaderGripperReadKey     string                 `json:"leader_gripper_read_key,omitempty"`
+	LeaderGripper string `json:"leader_gripper,omitempty"` // arm source
+
+	// Removed attributes, decoded only to be rejected by name.
+	percentopen.RemovedKeys `json:",squash"`
 }
 
 // Vec3 is a JSON-friendly millimetre vector.
@@ -105,7 +102,6 @@ const (
 	OutlierRotDegPerSec   = 2700.0
 	MoveTimeout           = 500 * time.Millisecond
 	MaxConsecutiveErrors  = 10
-	GripperDeadbandPct    = 3.0
 )
 
 // HasArmSource reports whether the pair reads a leader arm (else a pose tracker).
@@ -121,6 +117,9 @@ func (s Settings) MotionName() string {
 
 // Validate checks the settings. It does not check that resources exist.
 func (s Settings) Validate() error {
+	if err := s.RemovedKeys.Validate("viam:teleop:clutch"); err != nil {
+		return err
+	}
 	switch {
 	case s.LeaderArm != "" && (s.PoseTracker != "" || s.Body != ""):
 		return fmt.Errorf("leader_arm and pose_tracker/body are exclusive; a pair has one source")
@@ -189,37 +188,7 @@ func (s Settings) Validate() error {
 	if (s.LeaderGripper == "") != (s.FollowerGripper == "") {
 		return fmt.Errorf("leader_gripper and follower_gripper must be set together")
 	}
-	if s.LeaderGripper != "" {
-		if len(s.LeaderGripperReadCommand) == 0 {
-			return fmt.Errorf("leader_gripper_read_command is required when leader_gripper is set")
-		}
-		if s.LeaderGripperReadKey == "" {
-			return fmt.Errorf("leader_gripper_read_key is required when leader_gripper is set")
-		}
-	} else if len(s.LeaderGripperReadCommand) != 0 || s.LeaderGripperReadKey != "" {
-		return fmt.Errorf("leader_gripper_read_command and leader_gripper_read_key need leader_gripper")
-	}
-	mode, _ := gripper.NormalizeMode(s.FollowerGripperMode)
-	switch mode {
-	case "", gripper.ModeOpenClose, gripper.ModeOff:
-	case gripper.ModeCommand:
-		if err := gripper.ValidateTemplate(s.FollowerGripperCommand); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("follower_gripper_mode must be %q, %q or %q, got %q",
-			gripper.ModeCommand, gripper.ModeOpenClose, gripper.ModeOff, s.FollowerGripperMode)
-	}
-	if s.FollowerGripperCommand != nil && mode != gripper.ModeCommand {
-		return fmt.Errorf("follower_gripper_command needs follower_gripper_mode %q", gripper.ModeCommand)
-	}
 	return nil
-}
-
-// GripperReadConfig is how the leader gripper's percentage is read (arm source).
-type GripperReadConfig struct {
-	Command map[string]interface{}
-	Key     string
 }
 
 // Config is the resolved engine configuration. Build it with Settings.Resolve.
@@ -234,9 +203,7 @@ type Config struct {
 	MaxSpeedMMPerSec float64
 	MaxRotDegPerSec  float64
 
-	Hold        hold.Config
-	Gripper     gripper.OutputConfig
-	GripperRead GripperReadConfig
+	Hold hold.Config
 
 	MoveTimeout          time.Duration
 	MaxConsecutiveErrors int
@@ -264,15 +231,7 @@ func (s Settings) Resolve() (Config, error) {
 			DeadzonePosMM:       pick(s.PosDeadzoneMM, DefaultPosDeadzoneMM),
 			DeadzoneRotDeg:      pick(s.RotDeadzoneDeg, DefaultRotDeadzoneDeg),
 		},
-		Hold: hold.Config{Mode: s.LeaderHold, ManualExtra: s.ManualMode},
-		Gripper: gripper.OutputConfig{
-			Mode:        s.FollowerGripperMode,
-			Template:    s.FollowerGripperCommand,
-			Range:       s.GripperRange,
-			Invert:      s.GripperInvert,
-			DeadbandPct: GripperDeadbandPct,
-		},
-		GripperRead:          GripperReadConfig{Command: s.LeaderGripperReadCommand, Key: s.LeaderGripperReadKey},
+		Hold:                 hold.Config{Mode: s.LeaderHold, ManualExtra: s.ManualMode},
 		MoveTimeout:          MoveTimeout,
 		MaxConsecutiveErrors: MaxConsecutiveErrors,
 	}
@@ -298,10 +257,6 @@ func (s Settings) Resolve() (Config, error) {
 	if s.LeaderGripperCommands != nil {
 		cfg.Hold.Gripper = *s.LeaderGripperCommands
 	}
-	if cfg.Gripper.Mode == "" {
-		cfg.Gripper.Mode = gripper.ModeOpenClose
-	}
-	cfg.Gripper.Mode, _ = gripper.NormalizeMode(cfg.Gripper.Mode)
 	return cfg, nil
 }
 

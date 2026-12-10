@@ -8,8 +8,8 @@ import (
 	"go.viam.com/rdk/spatialmath"
 
 	"teleop/internal/filter"
-	"teleop/internal/gripper"
 	"teleop/internal/hold"
+	"teleop/internal/percentopen"
 )
 
 // Vec3 is a JSON-friendly millimetre vector.
@@ -60,21 +60,13 @@ type Settings struct {
 	LeaderCommands        *LeaderCommands        `json:"leader_commands,omitempty"`         // under "custom"
 	LeaderGripperCommands *GripperCommands       `json:"leader_gripper_commands,omitempty"` // any hold
 
-	// Gripper mirroring.
-	FollowerGripperMode      gripper.Mode           `json:"follower_gripper_mode,omitempty"`       // default "open_close"
-	FollowerGripperCommand   map[string]interface{} `json:"follower_gripper_command,omitempty"`    // template, "command" mode
-	GripperRange             float64                `json:"gripper_range,omitempty"`               // $steps at 100 %; default 850
-	GripperInvert            bool                   `json:"gripper_invert,omitempty"`              // squeeze-to-close
-	LeaderGripperReadCommand map[string]interface{} `json:"leader_gripper_read_command,omitempty"` // required with leader_gripper
-	LeaderGripperReadKey     string                 `json:"leader_gripper_read_key,omitempty"`     // dotted path; required with leader_gripper
-
 	removedKeys `json:",squash"`
 }
 
-// removedKeys are attributes of the so-101 service this model was carved from that no longer
-// exist. They are decoded so a stale config fails with the replacement named, instead of
-// running silently without the behaviour it asked for (rdk's attribute decoder ignores
-// unknown keys).
+// removedKeys are attributes of the so-101 service this model was carved from, and of this
+// module's DoCommand gripper adapter, that no longer exist. They are decoded so a stale config
+// fails with the replacement named, instead of running silently without the behaviour it asked
+// for (rdk's attribute decoder ignores unknown keys).
 type removedKeys struct {
 	BlockedFeedback         interface{} `json:"blocked_feedback,omitempty"`
 	FeedbackTorqueLimit     interface{} `json:"feedback_torque_limit,omitempty"`
@@ -92,6 +84,8 @@ type removedKeys struct {
 	MaxConsecutiveErrors    interface{} `json:"max_consecutive_errors,omitempty"`
 	CompensateAlignResidual interface{} `json:"compensate_align_residual,omitempty"`
 	AlignOrientationWeight  interface{} `json:"align_orientation_weight_mm_per_rad,omitempty"`
+
+	percentopen.RemovedKeys `json:",squash"`
 }
 
 // removed maps each removed key to what replaces it.
@@ -106,8 +100,8 @@ var removed = []struct {
 	{"follower_arm", "no replacement (feedback removed)", func(r removedKeys) interface{} { return r.FollowerArm }},
 	{"gripper_lock", "no replacement; gripper lock was removed with the so-101 manual-hold dependency", func(r removedKeys) interface{} { return r.GripperLock }},
 	{"gripper_lock_ms", "no replacement (gripper lock removed)", func(r removedKeys) interface{} { return r.GripperLockMs }},
-	{"gripper_in_min_pct", "rescale in the leader gripper module, or use gripper_invert", func(r removedKeys) interface{} { return r.GripperInMinPct }},
-	{"gripper_in_max_pct", "rescale in the leader gripper module, or use gripper_invert", func(r removedKeys) interface{} { return r.GripperInMaxPct }},
+	{"gripper_in_min_pct", "rescale in the leader gripper module", func(r removedKeys) interface{} { return r.GripperInMinPct }},
+	{"gripper_in_max_pct", "rescale in the leader gripper module", func(r removedKeys) interface{} { return r.GripperInMaxPct }},
 	{"gripper_deadband_pct", "fixed at 3 %", func(r removedKeys) interface{} { return r.GripperDeadbandPct }},
 	{"outlier_pos_mm_per_s", "fixed at 4500 mm/s", func(r removedKeys) interface{} { return r.OutlierPosMMPerSec }},
 	{"outlier_rot_deg_per_s", "fixed at 1800 deg/s", func(r removedKeys) interface{} { return r.OutlierRotDegPerSec }},
@@ -127,7 +121,6 @@ const (
 	OutlierRotDegPerSec   = 1800.0
 	MoveTimeout           = 500 * time.Millisecond
 	MaxConsecutiveErrors  = 10
-	GripperDeadbandPct    = 3.0
 	IKOrientationWeight   = 50.0
 )
 
@@ -137,6 +130,9 @@ func (s Settings) Validate() error {
 		if r.get(s.removedKeys) != nil {
 			return fmt.Errorf("%s is no longer supported by viam:teleop:leader-follower; %s", r.key, r.replacement)
 		}
+	}
+	if err := s.RemovedKeys.Validate("viam:teleop:leader-follower"); err != nil {
+		return err
 	}
 	if s.LeaderArm == "" {
 		return fmt.Errorf("leader_arm is required")
@@ -174,32 +170,8 @@ func (s Settings) Validate() error {
 	if err := hold.ValidateGripperCommands("leader_gripper_commands", s.LeaderGripperCommands); err != nil {
 		return err
 	}
-	mode, _ := gripper.NormalizeMode(s.FollowerGripperMode)
-	switch mode {
-	case "", gripper.ModeOpenClose, gripper.ModeOff:
-	case gripper.ModeCommand:
-		if err := gripper.ValidateTemplate(s.FollowerGripperCommand); err != nil {
-			return err
-		}
-	default:
-		return fmt.Errorf("follower_gripper_mode must be %q, %q or %q, got %q",
-			gripper.ModeCommand, gripper.ModeOpenClose, gripper.ModeOff, s.FollowerGripperMode)
-	}
-	if s.FollowerGripperCommand != nil && mode != gripper.ModeCommand {
-		return fmt.Errorf("follower_gripper_command needs follower_gripper_mode %q", gripper.ModeCommand)
-	}
 	if (s.LeaderGripper == "") != (s.FollowerGripper == "") {
 		return fmt.Errorf("leader_gripper and follower_gripper must be set together")
-	}
-	if s.LeaderGripper != "" {
-		if len(s.LeaderGripperReadCommand) == 0 {
-			return fmt.Errorf("leader_gripper_read_command is required when leader_gripper is set")
-		}
-		if s.LeaderGripperReadKey == "" {
-			return fmt.Errorf("leader_gripper_read_key is required when leader_gripper is set")
-		}
-	} else if len(s.LeaderGripperReadCommand) != 0 || s.LeaderGripperReadKey != "" {
-		return fmt.Errorf("leader_gripper_read_command and leader_gripper_read_key need leader_gripper")
 	}
 	if s.OriginOrientation != nil {
 		if _, err := s.OriginOrientation.ParseConfig(); err != nil {
@@ -222,12 +194,6 @@ func (s Settings) MotionName() string {
 	return s.MotionService
 }
 
-// GripperReadConfig is how the leader gripper's percentage is read.
-type GripperReadConfig struct {
-	Command map[string]interface{}
-	Key     string
-}
-
 // Config is the resolved engine configuration. Build it with Settings.Resolve.
 type Config struct {
 	Mapping         Mapping
@@ -245,9 +211,7 @@ type Config struct {
 	AlignOnStart            bool
 	AlignMaxPositionErrorMM float64
 
-	Hold        HoldConfig
-	Gripper     gripper.OutputConfig
-	GripperRead GripperReadConfig
+	Hold HoldConfig
 
 	MoveTimeout          time.Duration
 	MaxConsecutiveErrors int
@@ -303,14 +267,6 @@ func (s Settings) Resolve() (Config, error) {
 			Mode:        s.LeaderHold,
 			ManualExtra: s.ManualMode,
 		},
-		Gripper: gripper.OutputConfig{
-			Mode:        s.FollowerGripperMode,
-			Template:    s.FollowerGripperCommand,
-			Range:       s.GripperRange,
-			Invert:      s.GripperInvert,
-			DeadbandPct: GripperDeadbandPct,
-		},
-		GripperRead:          GripperReadConfig{Command: s.LeaderGripperReadCommand, Key: s.LeaderGripperReadKey},
 		MoveTimeout:          MoveTimeout,
 		MaxConsecutiveErrors: MaxConsecutiveErrors,
 	}
@@ -326,10 +282,6 @@ func (s Settings) Resolve() (Config, error) {
 	if s.LeaderGripperCommands != nil {
 		cfg.Hold.Gripper = *s.LeaderGripperCommands
 	}
-	if cfg.Gripper.Mode == "" {
-		cfg.Gripper.Mode = gripper.ModeOpenClose
-	}
-	cfg.Gripper.Mode, _ = gripper.NormalizeMode(cfg.Gripper.Mode)
 	return cfg, nil
 }
 

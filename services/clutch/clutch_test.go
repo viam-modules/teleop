@@ -26,22 +26,17 @@ import (
 // (mapstructure on the json tag), with a pose-tracker pair and an arm pair in one service.
 func TestAttributesDecodeThroughRDK(t *testing.T) {
 	attrs := utils.AttributeMap{
-		"scale":                    1.5,
-		"rotation_mode":            "relative",
-		"follower_gripper_mode":    "command",
-		"follower_gripper_command": map[string]interface{}{"set": "$steps"},
-		"gripper_range":            850.0,
+		"scale":         1.5,
+		"rotation_mode": "relative",
 		"pairs": []interface{}{
 			map[string]interface{}{"name": "left", "pose_tracker": "vive", "body": "left",
 				"follower_component": "right-gripper", "rate_hz": 90.0, "rotation_mode": "absolute"},
 			map[string]interface{}{"name": "right", "leader_arm": "so101-right", "leader_gripper": "so101-right-gripper",
 				"follower_component": "left-gripper", "follower_gripper": "left-gripper",
-				"leader_hold":                 "manual",
-				"leader_tool_offset_mm":       map[string]interface{}{"x": 0.0, "y": 0.0, "z": 100.0},
-				"leader_gripper_commands":     map[string]interface{}{"on_start": []interface{}{map[string]interface{}{"command": "set_torque", "enable": false}}},
-				"leader_gripper_read_command": map[string]interface{}{"command": "get_position"},
-				"leader_gripper_read_key":     "position_percentage",
-				"capture_control_sensor":      "capture"},
+				"leader_hold":             "manual",
+				"leader_tool_offset_mm":   map[string]interface{}{"x": 0.0, "y": 0.0, "z": 100.0},
+				"leader_gripper_commands": map[string]interface{}{"on_start": []interface{}{map[string]interface{}{"command": "set_torque", "enable": false}}},
+				"capture_control_sensor":  "capture"},
 		},
 	}
 	cfg, err := resource.TransformAttributeMap[*Config](attrs)
@@ -66,8 +61,18 @@ func TestAttributesDecodeThroughRDK(t *testing.T) {
 	test.That(t, right.RotationMode, test.ShouldEqual, engine.RotationRelative) // inherited
 	test.That(t, right.RateHz, test.ShouldEqual, 60)
 	test.That(t, right.Hold.Gripper.OnStart[0]["command"], test.ShouldEqual, "set_torque")
-	test.That(t, right.GripperRead.Key, test.ShouldEqual, "position_percentage")
 	test.That(t, pairs[1].Settings.ToolOffset().Z, test.ShouldEqual, 100)
+}
+
+func TestTheGripperAdapterAttributesAreRejectedThroughRDK(t *testing.T) {
+	cfg, err := resource.TransformAttributeMap[*Config](utils.AttributeMap{
+		"leader_arm": "l", "follower_component": "f", "gripper_range": 850.0,
+	})
+	test.That(t, err, test.ShouldBeNil)
+	_, _, err = cfg.Validate("services.0")
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, err.Error(), test.ShouldContainSubstring, "gripper_range was removed from viam:teleop:clutch")
+	test.That(t, err.Error(), test.ShouldContainSubstring, "services.0")
 }
 
 func TestValidateRejectsAPairWithoutASource(t *testing.T) {
@@ -99,7 +104,7 @@ func teleopDevRig(t *testing.T) (resource.Resource, map[string]*testfake.Arm, ma
 		motion.Named("left-motion"):   motions["left"],
 		motion.Named("right-motion"):  motions["right"],
 		motion.Named("wand-motion"):   motions["wand"],
-		gripper.Named("left-gripper"): testfake.NewGripper("", "", 0),
+		gripper.Named("left-gripper"): testfake.NewGripper(0),
 	}
 	conf := resource.Config{
 		Name: "teleop-clutch", API: generic.API, Model: Model,

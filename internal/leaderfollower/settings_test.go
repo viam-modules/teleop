@@ -6,8 +6,6 @@ import (
 	"time"
 
 	"go.viam.com/test"
-
-	"teleop/internal/gripper"
 )
 
 func TestResolveAppliesDefaults(t *testing.T) {
@@ -21,8 +19,6 @@ func TestResolveAppliesDefaults(t *testing.T) {
 	test.That(t, cfg.Hold.Mode, test.ShouldEqual, HoldNone)
 	test.That(t, cfg.MaxSpeedMMPerSec, test.ShouldEqual, 250)
 	test.That(t, cfg.MaxRotDegPerSec, test.ShouldEqual, 180)
-	test.That(t, cfg.Gripper.Mode, test.ShouldEqual, gripper.ModeOpenClose)
-	test.That(t, cfg.Gripper.DeadbandPct, test.ShouldEqual, 3)
 	test.That(t, cfg.MoveTimeout, test.ShouldEqual, 500*time.Millisecond)
 	test.That(t, cfg.MaxConsecutiveErrors, test.ShouldEqual, 10)
 	test.That(t, cfg.Mapping.Scale, test.ShouldEqual, 0) // Mapping defaults 0 to 1 itself
@@ -51,6 +47,20 @@ func TestRemovedKeysAreRejectedByName(t *testing.T) {
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, err.Error(), test.ShouldContainSubstring, key)
 	}
+
+	// The DoCommand gripper adapter's attributes, replaced by SetPercentOpen/GetPercentOpen.
+	for _, key := range []string{"follower_gripper_mode", "follower_gripper_command", "gripper_range",
+		"gripper_invert", "leader_gripper_read_command", "leader_gripper_read_key"} {
+		var s Settings
+		test.That(t, json.Unmarshal([]byte(`{"leader_arm": "l", "follower_component": "f", "`+key+`": false}`), &s), test.ShouldBeNil)
+		err := s.Validate()
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldStartWith, key+" was removed from viam:teleop:leader-follower; "+
+			"the gripper API's SetPercentOpen (follower) and GetPercentOpen (leader) are used instead")
+	}
+	var inv Settings
+	test.That(t, json.Unmarshal([]byte(`{"leader_arm": "l", "follower_component": "f", "gripper_invert": true}`), &inv), test.ShouldBeNil)
+	test.That(t, inv.Validate().Error(), test.ShouldContainSubstring, "the gripper module owns the direction")
 
 	for _, hold := range []Hold{"stiff", "torque_off"} {
 		err := Settings{LeaderArm: "l", FollowerComponent: "f", LeaderHold: hold}.Validate()
@@ -96,30 +106,9 @@ func TestGripperValidation(t *testing.T) {
 	s.LeaderGripper = "lg"
 	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "set together")
 	s.FollowerGripper = "fg"
-	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "leader_gripper_read_command is required")
-	s.LeaderGripperReadCommand = map[string]interface{}{"command": "get_position"}
-	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "leader_gripper_read_key is required")
-	s.LeaderGripperReadKey = "position_percentage"
 	test.That(t, s.Validate(), test.ShouldBeNil)
-
-	s.FollowerGripperMode = gripper.ModeCommand
-	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "follower_gripper_command is required")
-	s.FollowerGripperCommand = map[string]interface{}{"set": 5.0}
-	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "carries neither")
-	s.FollowerGripperCommand = map[string]interface{}{"set": "$steps"}
-	test.That(t, s.Validate(), test.ShouldBeNil)
-
-	// The migration alias resolves to command mode.
-	s.FollowerGripperMode = "xarm"
-	cfg, err := s.Resolve()
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, cfg.Gripper.Mode, test.ShouldEqual, gripper.ModeCommand)
-	test.That(t, cfg.GripperRead.Key, test.ShouldEqual, "position_percentage")
-
-	s.FollowerGripperMode = gripper.ModeOpenClose
-	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "follower_gripper_command needs")
 
 	s = base
-	s.LeaderGripperReadKey = "x"
-	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "need leader_gripper")
+	s.FollowerGripper = "fg"
+	test.That(t, s.Validate().Error(), test.ShouldContainSubstring, "set together")
 }
