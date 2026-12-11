@@ -60,6 +60,9 @@ type Settings struct {
 	LeaderCommands        *LeaderCommands        `json:"leader_commands,omitempty"`         // under "custom"
 	LeaderGripperCommands *GripperCommands       `json:"leader_gripper_commands,omitempty"` // any hold
 
+	// Recovery.
+	PipelineErrorRestarts *int `json:"pipeline_error_restarts,omitempty"` // default 3; 0 disables
+
 	removedKeys `json:",squash"`
 }
 
@@ -122,6 +125,8 @@ const (
 	MoveTimeout           = 500 * time.Millisecond
 	MaxConsecutiveErrors  = 10
 	IKOrientationWeight   = 50.0
+	// DefaultPipelineErrorRestarts is how many restarts are attempted after a pipeline error.
+	DefaultPipelineErrorRestarts = 3
 )
 
 // Validate checks the settings. It does not check that resources exist.
@@ -151,6 +156,9 @@ func (s Settings) Validate() error {
 	}
 	if s.MaxSpeedMMPerSec < 0 || s.MaxRotDegPerSec < 0 {
 		return fmt.Errorf("max_speed_mm_per_s and max_rotation_deg_per_s must be positive; the caps cannot be turned off")
+	}
+	if s.PipelineErrorRestarts != nil && *s.PipelineErrorRestarts < 0 {
+		return fmt.Errorf("pipeline_error_restarts must not be negative; 0 disables restarting")
 	}
 	if err := hold.ValidateMode(s.LeaderHold); err != nil {
 		return err
@@ -215,6 +223,10 @@ type Config struct {
 
 	MoveTimeout          time.Duration
 	MaxConsecutiveErrors int
+
+	// PipelineErrorRestarts is how many times the engine tries to restart the session after
+	// the pipeline reports an error, before staying stopped. 0 disables restarting.
+	PipelineErrorRestarts int
 }
 
 // Resolve turns the settings into an engine Config with every default applied.
@@ -267,8 +279,12 @@ func (s Settings) Resolve() (Config, error) {
 			Mode:        s.LeaderHold,
 			ManualExtra: s.ManualMode,
 		},
-		MoveTimeout:          MoveTimeout,
-		MaxConsecutiveErrors: MaxConsecutiveErrors,
+		MoveTimeout:           MoveTimeout,
+		MaxConsecutiveErrors:  MaxConsecutiveErrors,
+		PipelineErrorRestarts: DefaultPipelineErrorRestarts,
+	}
+	if s.PipelineErrorRestarts != nil {
+		cfg.PipelineErrorRestarts = *s.PipelineErrorRestarts
 	}
 	if s.SmoothTauMs != nil {
 		cfg.Filter.SmoothTau = time.Duration(*s.SmoothTauMs * float64(time.Millisecond))

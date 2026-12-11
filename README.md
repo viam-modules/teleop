@@ -192,7 +192,7 @@ follower = origin ∘ scale(leader_end_position ∘ leader_tool_offset) ∘ tool
 - Default → **capture**: nothing moves. Both arms' current poses become the reference, the gap is absorbed as a constant offset, and the leader's motion is mirrored as scaled deltas from the follower's pose.
 - `align_on_start: true` → **align**: the follower's pose is mapped back into the leader's frame, solved with a best-effort IK (a 5-DoF leader cannot reach every 6-DoF pose), and the leader is driven there with a blocking move. The leftover gap is absorbed, so the first target sent is exactly where the follower already is. A target outside the leader's reach is the usual cause of a large gap: pick `origin_translation_mm` so the follower's start pose maps into the leader's comfortable workspace (`origin = follower_start − scale × leader_tip`).
 
-Either way the follower is registered with the pipeline at its own pose, and the leader is held (`leader_hold`) until `stop`. A loop that stops itself on errors leaves the leader held (a hand may be on it); `stop` releases it. On a pipeline error the follower is also removed from the pipeline at once, so an arm whose driver clears its own faults cannot resume toward a stale target.
+Either way the follower is registered with the pipeline at its own pose, and the leader is held (`leader_hold`) until `stop`. A loop that stops itself on errors leaves the leader held (a hand may be on it); `stop` releases it. On a pipeline error the follower is also removed from the pipeline at once, so an arm whose driver clears its own faults cannot resume toward a stale target. The pair then restarts itself: after 1 s, doubling per attempt (1 s, 2 s, 4 s), it runs `start` again (re-capture or re-align against the follower's current pose), which is refused while the pipeline still reports the error. After `pipeline_error_restarts` failed attempts it stays stopped with `pipeline_error`; 30 s of running without one refills the attempts. `stop` cancels a pending restart.
 
 Arm methods used on the leader: `EndPosition` and `JointPositions` always; `Kinematics` and `MoveToJointPositions` with `align_on_start`; `Properties` and `SetManualMode` with `leader_hold: manual`; `DoCommand` with `leader_hold: custom`.
 
@@ -243,6 +243,7 @@ More in [`examples/so101-to-xarm.json`](examples/so101-to-xarm.json).
 | `leader_gripper_commands`     | object      | No             | `on_start` and `on_stop` lists of leader gripper DoCommand payloads. An SO-101 needs `set_torque` off on start to free its trigger.      |
 | `leader_gripper`              | string      | No             | Leader gripper to mirror, read with `GetPercentOpen`. Set with `follower_gripper`.                                                       |
 | `follower_gripper`            | string      | No             | Follower gripper, driven with `SetPercentOpen`. Set with `leader_gripper`.                                                               |
+| `pipeline_error_restarts`     | int         | No             | Restart attempts after a pipeline error before staying stopped. `0` disables restarting. Defaults to `3`.                                |
 | `auto_start`                  | bool        | No             | Start every pair on configure. A pair that fails fails the configure. Defaults to `false`.                                               |
 | `pairs`                       | object[]    | No             | Pairs, each a `name` plus any keys above.                                                                                                |
 
@@ -295,7 +296,8 @@ Returns the same shape as the clutch, with `leader_read_ms` in place of `source_
 
 | Key                                                         | Meaning                                                              |
 | ----------------------------------------------------------- | -------------------------------------------------------------------- |
-| `stopped_reason`                                            | `stopped`, `session_lost`, `pipeline_error` or `max_errors`.         |
+| `stopped_reason`                                            | `stopped`, `session_lost`, `pipeline_error` or `max_errors`. `pipeline_error` stays set while a restart is pending and after the attempts are spent. |
+| `restarts` / `restart_pending`                              | Restarts after a pipeline error since `start`; a restart is waiting or being attempted. |
 | `align_position_error_mm` / `align_orientation_error_deg`   | The gap between the mapped leader and the follower after `start`.    |
 | `align_poses`                                               | Follower pose, leader target, leader actual, joints and residual.    |
 
