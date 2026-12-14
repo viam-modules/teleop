@@ -118,7 +118,7 @@ Fixed obstacles. At each `start` the service reads the frame system once: the ge
 
 `{"command": "clear_constraint"}` is sent when the session ends.
 
-Limits: one surface at a time, the nearest. Only the tool is checked, and only against obstacles that never move; the planner still checks the rest of the arm, and a refusal from it ends the session as before. A surface the hand has crossed stays in force until the hand comes back across it. A session that starts with the tool already inside an obstacle's margin has no surface until the tool leaves it.
+Limits: one surface at a time, the nearest. Only the tool is checked, and only against obstacles that never move; the planner still checks the rest of the arm, and a refusal from it ends the session as before. A surface the hand has crossed stays in force until the hand comes back across it. A session that starts with the tool already resting near an obstacle (inside the margin) is held at the clearance it has, and gets the full margin once it has moved out to it. A session that starts with the tool overlapping an obstacle has no surface; the planner refuses instead.
 
 
 Fixed: outlier rejection at 4500 mm/s and 2700 deg/s (accepted after 5 in a row), a 500 ms send timeout, a 3 % gripper deadband.

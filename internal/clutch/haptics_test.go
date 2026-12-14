@@ -78,11 +78,37 @@ func TestGuardHoldsTheSurfaceMeasuredFromOutside(t *testing.T) {
 	test.That(t, g.status().Obstacle, test.ShouldEqual, "")
 }
 
+func TestGuardStartingInContactHoldsTheToolWhereItIs(t *testing.T) {
+	g := newGuard(tableWorld(t))
+	// The session begins with the tool 2 mm off the table (follower frame at z = 262), the
+	// way it is left after a session that ended resting on the surface. It is inside the
+	// 5 mm margin but outside the table, so there is a surface, at the clearance it has.
+	p := g.update(at(500, 100, 262))
+	test.That(t, p, test.ShouldNotBeNil)
+	test.That(t, p.normal.Z, test.ShouldAlmostEqual, 1, 1e-6)
+	test.That(t, p.point.Z, test.ShouldAlmostEqual, 262, 1e-6)
+	// Starting does not move the follower.
+	test.That(t, g.project(at(500, 100, 262)).Point().Z, test.ShouldAlmostEqual, 262, 1e-6)
+
+	// The hand pushes down: held at 262, not driven into the table.
+	g.update(at(510, 100, 200))
+	test.That(t, g.status().Contact, test.ShouldBeTrue)
+	held := g.project(at(510, 100, 200))
+	test.That(t, held.Point().Z, test.ShouldAlmostEqual, 262, 1e-3)
+	test.That(t, held.Point().X, test.ShouldAlmostEqual, 510, 1e-6)
+
+	// Lifted clear of the margin, the next approach gets the full 5 mm again.
+	g.update(at(510, 100, 290))
+	g.update(at(510, 100, 200))
+	test.That(t, g.project(at(510, 100, 200)).Point().Z, test.ShouldAlmostEqual, 265, 1e-3)
+}
+
 func TestGuardStartingInsideAnObstacleDoesNothing(t *testing.T) {
 	g := newGuard(tableWorld(t))
-	// Never seen from outside: there is no plane to trust, so nothing is enforced.
-	test.That(t, g.update(at(500, 100, 252)), test.ShouldBeNil)
-	test.That(t, g.project(at(500, 100, 252)).Point().Z, test.ShouldEqual, 252)
+	// Overlapping the table by 3 mm (follower frame at z = 257): there is no trustworthy
+	// way out to measure, so nothing is enforced and the planner is left to refuse.
+	test.That(t, g.update(at(500, 100, 257)), test.ShouldBeNil)
+	test.That(t, g.project(at(500, 100, 257)).Point().Z, test.ShouldEqual, 257)
 	test.That(t, g.status().Contact, test.ShouldBeFalse)
 }
 

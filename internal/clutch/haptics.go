@@ -39,6 +39,10 @@ type plane struct {
 	normal   r3.Vector // unit, pointing to the allowed side
 	label    string    // the obstacle behind it
 	obstacle int       // its index in the world
+	// margin is how far from the obstacle this plane keeps the tool. It is surfaceMarginMM,
+	// except for a plane first measured from inside that distance, which keeps the tool
+	// where it was found.
+	margin float64
 }
 
 // guard keeps the follower out of the nearest fixed obstacle.
@@ -108,6 +112,7 @@ func (g *guard) update(target spatialmath.Pose) *plane {
 			normal:   n,
 			label:    g.world.Label(obstacle),
 			obstacle: obstacle,
+			margin:   surfaceMarginMM,
 		}
 		return g.copyLocked()
 	}
@@ -118,11 +123,29 @@ func (g *guard) update(target spatialmath.Pose) *plane {
 		g.contact = g.behindLocked(target.Point())
 		return g.copyLocked()
 	}
-	// Inside the margin with no surface crossed: either there is none yet (the session
-	// began here) or the hand came in around the side of the last one. Nothing is enforced;
-	// the planner still refuses a real collision.
-	g.contact = false
-	return g.copyLocked()
+	// Inside the margin with no surface for this obstacle: the session began here (a
+	// follower left resting on a surface sits just inside the margin, so this is the usual
+	// way a session starts in contact), or the hand came in around the side of another
+	// surface. While the tool is still outside the obstacle itself the way out can be
+	// measured, so the surface goes where the tool is: it is held at the clearance it has,
+	// and gets the full margin back once it has moved out to it.
+	if dist > 0 {
+		if n, ok := g.world.Normal(target, obstacle); ok {
+			g.current = &plane{
+				point:    target.Point(),
+				normal:   n,
+				label:    g.world.Label(obstacle),
+				obstacle: obstacle,
+				margin:   dist,
+			}
+			g.contact = false
+			return g.copyLocked()
+		}
+	}
+	// Already inside the obstacle, or no measurable way out: nothing is enforced, and the
+	// planner still refuses a real collision.
+	g.current, g.contact = nil, false
+	return nil
 }
 
 func (g *guard) behindLocked(point r3.Vector) bool {
@@ -147,7 +170,7 @@ func (g *guard) refitLocked(target spatialmath.Pose) {
 	if !ok {
 		return
 	}
-	g.current.point = at.Add(g.current.normal.Mul(surfaceMarginMM - d))
+	g.current.point = at.Add(g.current.normal.Mul(g.current.margin - d))
 }
 
 func (g *guard) copyLocked() *plane {
@@ -173,8 +196,8 @@ func (g *guard) project(cmd spatialmath.Pose) spatialmath.Pose {
 	// Only near the surface: far from it the tool cannot be inside the margin.
 	if at.Sub(g.current.point).Dot(g.current.normal) < projectCheckMM {
 		if d, ok := g.world.Distance(spatialmath.NewPose(at, cmd.Orientation()), g.current.obstacle); ok &&
-			d < surfaceMarginMM-projectToleranceMM {
-			at = at.Add(g.current.normal.Mul(surfaceMarginMM - d))
+			d < g.current.margin-projectToleranceMM {
+			at = at.Add(g.current.normal.Mul(g.current.margin - d))
 			moved = true
 		}
 	}
